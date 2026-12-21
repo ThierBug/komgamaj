@@ -1,0 +1,109 @@
+﻿valeur_actuelle;action;valeur_cible
+2016;SUPPRIMER;
+action;CONSERVER;action
+adulte;CONSERVER;adulte
+adventure;REMPLACER;aventure
+amitié;CONSERVER;amitié
+animalier;REMPLACER;animaux
+animaux;CONSERVER;animaux
+anticipation;CONSERVER;anticipation
+art book;CONSERVER;art book
+arts martiaux;CONSERVER;arts martiaux
+arts-martiaux;REMPLACER;arts martiaux
+auto-fiction;CONSERVER;auto-fiction
+autre monde;CONSERVER;autre monde
+aventure;CONSERVER;aventure
+bataille navale;CONSERVER;bataille navale
+biographie;CONSERVER;biographie
+chronique sociale;CONSERVER;chronique sociale
+combats;CONSERVER;combats
+comedie;REMPLACER;comédie
+comédie;CONSERVER;comédie
+conte;CONSERVER;conte
+cuisine;REMPLACER;gastronomie
+documentaire;CONSERVER;documentaire
+dogbanov;SUPPRIMER;
+drama;REMPLACER;drame
+drame;CONSERVER;drame
+démons;CONSERVER;démons
+ecchi;CONSERVER;ecchi
+edition spéciale;CONSERVER;edition spéciale
+elfe;CONSERVER;elfe
+erotique;REMPLACER;érotique
+espionnage;CONSERVER;espionnage
+essai;CONSERVER;essai
+fantastique;CONSERVER;fantastique
+fantasy;CONSERVER;fantasy
+fantômes;CONSERVER;fantômes
+gastronomie;CONSERVER;gastronomie
+genre manga;REMPLACER;manga
+genres manga;REMPLACER;manga
+guerre;CONSERVER;guerre
+handicap;CONSERVER;handicap
+heroic fantasy;CONSERVER;heroic fantasy
+heroic-fantasy;REMPLACER;heroic fantasy
+histoire;REMPLACER;historique
+histoires-courtes;REMPLACER;histoires courtes
+historique;CONSERVER;historique
+homme;SUPPRIMER;
+horreur;CONSERVER;horreur
+humoristique;REMPLACER;humour
+humour;CONSERVER;humour
+illustration;CONSERVER;illustration
+intégrale;CONSERVER;intégrale
+japon;CONSERVER;japon
+jeunesse;CONSERVER;jeunesse
+jeux-video;REMPLACER;jeux vidéo
+kodansha;SUPPRIMER;
+manga;CONSERVER;manga
+manga - seinen;REMPLACER;manga|seinen
+mariage;CONSERVER;mariage
+mature;CONSERVER;mature
+medical;REMPLACER;médical
+monstres;CONSERVER;monstres
+musique;CONSERVER;musique
+mystery;REMPLACER;mystère
+mystère;CONSERVER;mystère
+médical;CONSERVER;médical
+médiéval fantastique;CONSERVER;médiéval fantastique
+nao akinari;SUPPRIMER;
+onirique;CONSERVER;onirique
+parodie;CONSERVER;parodie
+philosophique;CONSERVER;philosophique
+pika ( shonen );SUPPRIMER;
+polar;REMPLACER;policier
+policier;CONSERVER;policier
+politique;CONSERVER;politique
+post-apocalyptique;CONSERVER;post-apocalyptique
+psychological;REMPLACER;psychologique
+psychologique;CONSERVER;psychologique
+quotidien;CONSERVER;quotidien
+roman graphique;CONSERVER;roman graphique
+romance;CONSERVER;romance
+royauté;CONSERVER;royauté
+school-life;REMPLACER;school life
+science-fiction;CONSERVER;science-fiction
+score: 8;SUPPRIMER;
+seinen;CONSERVER;seinen
+shinigami;CONSERVER;shinigami
+shonen;CONSERVER;shonen
+slice of life;REMPLACER;tranche de vie
+social;REMPLACER;société
+société;CONSERVER;société
+sport;CONSERVER;sport
+sports;REMPLACER;sport
+super pouvoirs;CONSERVER;super pouvoirs
+super-héros;CONSERVER;super-héros
+supernatural;REMPLACER;surnaturel
+surnaturel;CONSERVER;surnaturel
+suspence;REMPLACER;suspense
+suspense;CONSERVER;suspense
+série incomplète;CONSERVER;série incomplète
+thriller;CONSERVER;thriller
+tragique;CONSERVER;tragique
+tranche de vie;CONSERVER;tranche de vie
+tranche-de-vie;REMPLACER;tranche de vie
+western;CONSERVER;western
+yamakawa naoki;SUPPRIMER;
+écologie;CONSERVER;écologie
+érotique;CONSERVER;érotique

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.bak*
+*.sqlite*
+.env
+data/
+history.jsonl
+verified_incomplete.json
+semi_auto_proposals.json
+komgamaj_mode.json
+komga_config.json
+series_urls_override.csv
