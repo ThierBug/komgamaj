@@ -84,6 +84,34 @@ Sur chaque tome (et directement dans les propositions Semi-Auto), le bouton **`�
 
 ---
 
+## 🛡️ Sauvegarde et restauration des métadonnées Komga (recommandé)
+
+KomgaMAJ ne modifie jamais vos fichiers `.cbz` / `.cbr`, mais il met à jour les métadonnées enregistrées dans la base de données SQLite de Komga (`database.sqlite`). Avant une première utilisation massive ou un gros passage en Semi-Auto, faites une sauvegarde.
+
+### 💾 Sauvegarder avant de lancer KomgaMAJ
+
+- **Via l'interface web de Komga** : ouvrez **Paramètres du serveur** → **Gestion du serveur**, téléchargez une sauvegarde de la base (ou vérifiez vos sauvegardes automatiques) et conservez l'archive `.zip`.
+- **En ligne de commande (Docker)** :
+  ```bash
+  docker stop komga
+  cp /chemin/vers/komga/config/database.sqlite \
+     /chemin/vers/komga/config/database.sqlite.bak_$(date +%Y%m%d_%H%M%S)
+  docker start komga
+  ```
+
+### ♻️ Restaurer les métadonnées en cas de besoin
+
+1. Arrêtez **Komga** (et mettez KomgaMAJ en pause si un scan Semi-Auto tourne).
+2. Déplacez la base actuelle et supprimez les fichiers temporaires `-wal` / `-shm` :
+   ```bash
+   cd /chemin/vers/komga/config
+   mv database.sqlite database.sqlite.avant_restauration
+   rm -f database.sqlite-wal database.sqlite-shm
+   ```
+3. Remettez votre sauvegarde (`database.sqlite` extraite du `.zip` ou votre copie `.bak_*`), puis relancez `docker start komga`.
+
+---
+
 ## 🚀 Installation rapide (Docker Compose)
 
 1. Créez un fichier `docker-compose.yml` :
