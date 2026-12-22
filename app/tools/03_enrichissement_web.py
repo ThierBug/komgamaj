@@ -125,21 +125,84 @@ def strip_leading_article(s):
     return re.sub(r"^(?:l'|le\s+|la\s+|les\s+|un\s+|une\s+|the\s+)", "", nfc_clean(s), flags=re.IGNORECASE).strip()
 
 
+_SEARCH_STOPWORDS = {
+    "the","a","an","of","and","or","in","on","at","to","for","with","by","from",
+    "le","la","les","l","un","une","des","de","du","d","et","ou","en","au","aux",
+    "sur","sous","dans","par","pour","sans","avec",
+}
+_GENERIC_SUBTITLE_WORDS = {
+    "edition","volume","tome","integrale","deluxe","perfect","special","gaiden",
+    "zero","chronicle","chronicles","adventure","adventures","story","stories",
+    "legend","legends","world","master","dragon","monster","part","film","movie",
+    "remix","remastered","reloaded","plus","new","next","return","returns",
+}
+_TITLE_SEG_RE = re.compile(r"\s*[:–—]\s*|\s+-\s+")
+
+def _content_tokens(text):
+    toks = re.split(r"[\s'’\"()\[\],.!?;:–—/-]+", nfc_clean(text).lower())
+    return [t for t in toks if len(t) >= 2 and t not in _SEARCH_STOPWORDS]
+
+def _split_title_segments(text):
+    t = re.sub(r"\s*\(\d{4}\)\s*$", "", reorder_trailing_paren(nfc_clean(text))).strip()
+    return [s.strip() for s in _TITLE_SEG_RE.split(t) if s.strip()]
+
+def _build_search_subqueries(title, max_q=5):
+    t = nfc_clean(title)
+    if not t: return []
+    raw_q = [t]
+    no_art = strip_leading_article(t)
+    if no_art: raw_q.append(no_art)
+    segs = _split_title_segments(t)
+    if len(segs) > 1:
+        raw_q.append(segs[-1])
+        raw_q.append(segs[0])
+    cw = [w for w in re.split(r"[\s'’\"()\[\],.!?;:–—/-]+", t) if len(w) >= 2 and w.lower() not in _SEARCH_STOPWORDS]
+    if len(cw) >= 3: raw_q.append(" ".join(cw[:2]))
+    if len(cw) >= 4: raw_q.append(" ".join(cw[-2:]))
+    rare = [w for w in cw if len(w) >= 6 and w.lower() not in _GENERIC_SUBTITLE_WORDS]
+    if rare: raw_q.append(max(rare, key=len))
+    seen, out = set(), []
+    for q in raw_q:
+        qn = q.strip()
+        ql = qn.lower()
+        if len(qn) >= 2 and ql not in seen:
+            seen.add(ql)
+            out.append(qn)
+    return out[:max_q]
+
 def title_similarity(a, b):
     ka, kb = norm_title_key(a), norm_title_key(b)
-    if not ka or not kb:
-        return 0.0
-    if ka == kb:
-        return 1.0
+    if not ka or not kb: return 0.0
+    if ka == kb: return 1.0
     ka2 = norm_title_key(strip_leading_article(reorder_trailing_paren(a)))
     kb2 = norm_title_key(strip_leading_article(reorder_trailing_paren(b)))
-    if ka2 and ka2 == kb2:
-        return 0.96
-    return max(
+    if ka2 and ka2 == kb2: return 0.96
+    best = max(
         SequenceMatcher(None, ka, kb).ratio(),
         SequenceMatcher(None, ka2, kb2).ratio() * 0.95 if (ka2 and kb2) else 0.0,
     )
-
+    a_set = {x for x in (ka, ka2) if x}
+    b_set = {x for x in (kb, kb2) if x}
+    for tset, other in ((a_set, b), (b_set, a)):
+        for idx, seg in enumerate(_split_title_segments(other)):
+            sk = norm_title_key(seg)
+            sk2 = norm_title_key(strip_leading_article(seg))
+            if not (tset & {x for x in (sk, sk2) if x}): continue
+            cw = _content_tokens(sk)
+            if idx > 0:
+                if len(cw) >= 4: best = max(best, 0.92)
+                elif len(cw) >= 2: best = max(best, 0.88)
+                elif len(cw) == 1 and len(cw[0]) >= 5 and cw[0] not in _GENERIC_SUBTITLE_WORDS: best = max(best, 0.80)
+            elif len(cw) >= 2 or len(sk) >= 5:
+                best = max(best, 0.79)
+    acw = _content_tokens(ka)
+    if len(acw) >= 2 and f" {ka} " in f" {kb} ":
+        if kb.endswith(ka):
+            best = max(best, 0.86 if len(acw) >= 3 else 0.81)
+        else:
+            bcw = max(len(_content_tokens(kb)), 1)
+            best = max(best, min(0.80, 0.72 + 0.08 * len(acw) / bcw))
+    return best
 
 def smart_title_token(tok):
     if INITIALS_RE.match(tok):
@@ -163,6 +226,12 @@ def is_allcaps_word(tok):
 
 def is_mixed_word(tok):
     return any(c.islower() for c in tok)
+
+
+def author_canonical_key(name):
+    s = strip_accents(nfc_clean(name or "")).lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", s) if t]
+    return " ".join(sorted(tokens))
 
 
 def normalize_web_author_name(raw, author_map):
@@ -200,6 +269,10 @@ def normalize_web_author_name(raw, author_map):
     low_map = author_map.get("__lower__", {})
     if s.lower() in low_map:
         return low_map[s.lower()]
+    canon_map = author_map.get("__canon__", {})
+    ck = author_canonical_key(s)
+    if ck and ck in canon_map:
+        return canon_map[ck]
     return s
 
 
@@ -439,78 +512,60 @@ def _bdt_normalize_label(raw_lbl):
 
 
 def bdt_search_series(fetcher, title):
-    from difflib import SequenceMatcher
     t_clean = nfc_clean(title)
-    if not t_clean:
-        return []
-
+    if not t_clean: return []
+    lang_skip = re.compile(r"\(en\s+(?:anglais|portugais|espagnol|allemand|italien|n[ée]erlandais|japonais|polonais|russe|chinois|cor[ée]en)\)", re.I)
     queries = [t_clean]
     no_art = _BDT_LEAD_ART_RE.sub("", t_clean).strip()
-    if no_art and no_art.lower() != t_clean.lower():
-        queries.append(no_art)
-    # Variante "et" <-> "&" (l'AJAX Bedetheque est strict sur ce caractère)
+    if no_art and no_art.lower() != t_clean.lower(): queries.append(no_art)
     for base_q in list(queries):
-        if re.search(r"\bet\b", base_q, re.IGNORECASE):
-            queries.append(re.sub(r"\bet\b", "&", base_q, flags=re.IGNORECASE))
-        elif "&" in base_q:
-            queries.append(re.sub(r"\s*&\s*", " et ", base_q))
-    # Préfixe court si titre long ou avec sous-titre
+        if re.search(r"\bet\b", base_q, re.I): queries.append(re.sub(r"\bet\b", "&", base_q, flags=re.I))
+        elif "&" in base_q: queries.append(re.sub(r"\s*&\s*", " et ", base_q))
     short_q = re.split(r"\s+[-–:]\s+", no_art or t_clean)[0].strip()
     words = short_q.split()
-    if len(words) > 2:
-        queries.append(" ".join(words[:2]))
-    elif words and words[0].isdigit() and len(words) > 1:
-        queries.append(words[0])
-    if len(t_clean.split()) > 3 and t_clean.split()[0].isdigit():
-        queries.append(t_clean.split()[0])
-
+    if len(words) > 2: queries.append(" ".join(words[:2]))
+    elif words and words[0].isdigit() and len(words) > 1: queries.append(words[0])
     seen_q, uniq_q = set(), []
     for q in queries:
         ql = q.lower().strip()
-        if ql and len(ql) >= 2 and ql not in seen_q:
-            seen_q.add(ql)
-            uniq_q.append(q)
+        if len(ql) >= 2 and ql not in seen_q:
+            seen_q.add(ql); uniq_q.append(q)
 
-    target_k = norm_title_key(t_clean)
     by_sid = {}
+    def _add(sid, lbl):
+        if not sid or not lbl or lang_skip.search(lbl): return
+        clean_lbl, has_disambig = _bdt_normalize_label(lbl)
+        score = max(title_similarity(t_clean, lbl), title_similarity(t_clean, clean_lbl) - (0.01 if has_disambig else 0.0))
+        prev = by_sid.get(sid)
+        if not prev or score > prev["score"]:
+            by_sid[sid] = {"id": sid, "label": lbl, "clean_label": clean_lbl, "has_disambig": has_disambig,
+                           "score": score, "url": f"https://www.bedetheque.com/serie-{sid}-BD-x__10000.html"}
 
     for qi, q in enumerate(uniq_q):
         url = "https://www.bedetheque.com/ajax/series?term=" + urllib.parse.quote(q)
         st, body = fetcher.get(url, extra_headers={"X-Requested-With": "XMLHttpRequest"})
-        if st != 200 or not body or not body.strip().startswith("["):
-            continue
-        try:
-            items = json.loads(body)
-        except Exception:
-            continue
+        if st != 200 or not body or not body.strip().startswith("["): continue
+        try: items = json.loads(body)
+        except Exception: continue
         for it in items:
-            sid = str(it.get("id") or "").strip()
-            lbl = nfc_clean(html_unescape(it.get("value") or it.get("label") or ""))
-            if not sid or not lbl:
-                continue
-            if re.search(r"\(en\s+(?:anglais\vert{}portugais\vert{}espagnol\vert{}allemand\vert{}italien\vert{}n[ée]erlandais\vert{}japonais\vert{}polonais\vert{}russe\vert{}chinois\vert{}cor[ée]en)\)", lbl, re.IGNORECASE):
-                continue
-            clean_lbl, has_disambig = _bdt_normalize_label(lbl)
-            s_raw = SequenceMatcher(None, target_k, norm_title_key(lbl)).ratio()
-            s_clean = SequenceMatcher(None, target_k, norm_title_key(clean_lbl)).ratio()
-            score = max(s_raw, s_clean - (0.01 if has_disambig else 0.0))
-            prev = by_sid.get(sid)
-            if not prev or score > prev["score"]:
-                by_sid[sid] = {
-                    "id": sid,
-                    "label": lbl,
-                    "clean_label": clean_lbl,
-                    "has_disambig": has_disambig,
-                    "score": score,
-                    "url": f"https://www.bedetheque.com/serie-{sid}-BD-x__10000.html",
-                }
-        # Inutile de multiplier les requêtes si on a déjà un match parfait sans homonymie
-        if qi == 0 and any(c["score"] >= 0.99 and not c["has_disambig"] for c in by_sid.values()):
-            break
+            _add(str(it.get("id") or "").strip(), nfc_clean(html_unescape(it.get("value") or it.get("label") or "")))
+        if qi == 0 and any(c["score"] >= 0.92 and not c["has_disambig"] for c in by_sid.values()): break
 
-    cands = sorted(by_sid.values(), key=lambda x: (-x["score"], x["has_disambig"], len(x["label"])))
-    return cands
+    if not any(c["score"] >= 0.88 and not c["has_disambig"] for c in by_sid.values()):
+        for q in _build_search_subqueries(t_clean, max_q=4):
+            url = "https://www.bedetheque.com/search/tout?RechTexte=" + urllib.parse.quote(q)
+            st, body = fetcher.get(url)
+            if st != 200 or not body: continue
+            sp = BeautifulSoup(body, "html.parser")
+            for a in sp.select("a[href*='/serie-']"):
+                ms = re.search(r"/serie-(\d+)-BD-", a.get("href", ""), re.I)
+                if not ms: continue
+                l1 = a.select_one(".bdt-liste-l1")
+                raw = re.sub(r"\s+", " ", (l1 or a).get_text("")).strip()
+                _add(ms.group(1), nfc_clean(html_unescape(raw)))
+            if any(c["score"] >= 0.88 and not c["has_disambig"] for c in by_sid.values()): break
 
+    return sorted(by_sid.values(), key=lambda x: (-x["score"], x["has_disambig"], len(x["label"])))
 
 def bdt_pick_best_series(fetcher, cands, min_score, s_pub, s_books, author_map, fetch_bdt_albums, nums_needing_summary, is_oneshot):
     """Sélectionne la bonne fiche Bedetheque, avec désambiguïsation par titres de tomes / éditeur en cas d'homonymes."""
@@ -752,36 +807,34 @@ def bdt_parse_series_page(fetcher, series_url, author_map, fetch_album_pages=Fal
 
 def mn_search_series(fetcher, series_title):
     t = nfc_clean(series_title)
-    queries = [t]
-    no_art = strip_leading_article(t)
-    if no_art and no_art.lower() != t.lower():
-        queries.append(no_art)
-
+    if not t: return []
+    queries = _build_search_subqueries(t, max_q=5)
     candidates = {}
-    for q in queries:
+    for qi, q in enumerate(queries):
         url = "https://www.manga-news.com/index.php/recherche/?q=" + urllib.parse.quote(q) + "&cat=manga-serie-vf"
         status, html = fetcher.get(url)
-        if status != 200 or not html:
-            continue
-        soup = BeautifulSoup(html, "lxml")
+        if status != 200 or not html: continue
+        soup = BeautifulSoup(html, "html.parser")
         for a in soup.select("a[href*='/index.php/serie/']"):
-            href = a.get("href", "").strip()
-            if not href or "/serie-vo/" in href:
-                continue
-            if not href.startswith("http"):
-                href = "https://www.manga-news.com/" + href.lstrip("/")
-            raw_txt = nfc_clean(a.get_text(" ", strip=True))
-            if not raw_txt:
-                continue
-            clean_lbl = re.sub(r"\s*\(\d{4}\).*$", "", raw_txt).strip()
+            href = (a.get("href") or "").strip()
+            if not href or "/serie-vo/" in href: continue
+            if not href.startswith("http"): href = "https://www.manga-news.com/" + href.lstrip("/")
+            href = href.split("#", 1)[0].split("?", 1)[0]
+            if not re.search(r"/index\.php/serie/[^/]+/?$", href, re.I): continue
+            title_attr = nfc_clean(a.get("title") or "")
+            if re.match(r"^S[ée]ries?\s+Manga\s+VF\s*[-–:]\s*", title_attr, re.I):
+                clean_lbl = re.sub(r"^S[ée]ries?\s+Manga\s+VF\s*[-–:]\s*", "", title_attr, flags=re.I).strip()
+            else:
+                raw_txt = nfc_clean(a.get_text(" ", strip=True))
+                clean_lbl = re.sub(r"\s*\(\d{4}\).*$", "", raw_txt).strip()
+            if not clean_lbl: continue
             score = title_similarity(t, clean_lbl)
             if href not in candidates or score > candidates[href]["score"]:
                 candidates[href] = {"label": clean_lbl, "url": href, "score": score}
-        if any(c["score"] >= 0.99 for c in candidates.values()):
-            break
-
-    return sorted(candidates.values(), key=lambda x: x["score"], reverse=True)
-
+        if any(c["score"] >= 0.95 for c in candidates.values()): break
+        if any(c["score"] >= 0.88 for c in candidates.values()): break
+        if qi >= 1 and any(c["score"] >= 0.85 for c in candidates.values()): break
+    return sorted(candidates.values(), key=lambda x: (-x["score"], len(x["label"])))
 
 def parse_mn_entry_infos(soup):
     info = {}
@@ -991,22 +1044,96 @@ def mn_parse_book_editions(fetcher, url, num_int, author_map=None):
     return editions, (parent_url or url)
 
 
+def mn_list_series_editions(fetcher, url, enrich=False):
+    raw = str(url or "").strip()
+    m_s = re.search(r"/index\.php/serie/(?:editions/)?([^/?#]+)", raw, re.I)
+    series_slug = m_s.group(1) if m_s else ""
+    if not series_slug:
+        m_m = re.search(r"/index\.php/manga/([^/?#]+)", raw, re.I)
+        if m_m:
+            st, html = fetcher.get(raw)
+            if st == 200 and html:
+                pu = _mn_find_parent_series_url(BeautifulSoup(html, "html.parser"), m_m.group(1))
+                mp = re.search(r"/index\.php/serie/(?:editions/)?([^/?#]+)", str(pu or ""), re.I)
+                if mp:
+                    series_slug = mp.group(1)
+    if not series_slug:
+        return []
+    ed_page = f"https://www.manga-news.com/index.php/serie/editions/{series_slug}"
+    st, html = fetcher.get(ed_page)
+    if st != 200 or not html:
+        return []
+    sp = BeautifulSoup(html, "html.parser")
+    wrappers = sp.select("div.boxed.entries > div.boxedTitleWrapper") or sp.select("div.boxedTitleWrapper")
+    sections = []
+    for w in wrappers:
+        lbl = " ".join(w.get_text(" ", strip=True).split())
+        if not any(k in lbl.lower() for k in ("volume", "edition", "édition")):
+            continue
+        slugs, vols = [], {}
+        for sib in w.find_next_siblings():
+            if "boxedTitleWrapper" in (sib.get("class") or []):
+                break
+            for a in sib.select("a[href*='/manga/']"):
+                href = (a.get("href") or "").strip()
+                low = href.lower()
+                if any(x in low for x in ("/critique/", "/visuels/", "/fans/", "/manga-vo/")):
+                    continue
+                full = href if href.startswith("http") else "https://www.manga-news.com/" + href.lstrip("/")
+                mv = re.search(r"/manga/([^/?#]+)/vol-(\d+)\b", href, re.I)
+                if mv:
+                    sl, vn = mv.group(1), int(mv.group(2))
+                    if sl not in slugs:
+                        slugs.append(sl)
+                    vols.setdefault(vn, full)
+        if not vols:
+            continue
+        vnums = sorted(vols)
+        sec = {
+            "idx": len(sections), "label": lbl, "series_slug": series_slug,
+            "slugs": slugs, "vols": vols, "count": len(vols),
+            "range": f"{vnums[0]}..{vnums[-1]}" if len(vnums) > 1 else str(vnums[0]),
+            "first_url": vols[vnums[0]], "ed_page": ed_page,
+        }
+        if enrich:
+            st1, h1 = fetcher.get(sec["first_url"])
+            if st1 == 200 and h1:
+                sp1 = BeautifulSoup(h1, "html.parser")
+                inf = parse_mn_entry_infos(sp1)
+                pub = inf.get("editeur vf") or inf.get("editeur") or ""
+                sec["publisher"] = re.sub(r"\s*\(.*?\)\s*$", "", pub).strip()
+                dt = parse_french_date(inf.get("date de publication") or inf.get("parution") or "")
+                sec["year"] = dt[:4] if dt else ""
+                ht = sp1.select_one("h1")
+                t = nfc_clean(ht.get_text(" ", strip=True)) if ht else ""
+                sec["title"] = re.sub(r"\s+Vol\.?\s*\d+.*$", "", t, flags=re.I).strip()
+                cov = _mn_extract_cover_url(sp1) or ""
+                if cov.startswith("/"):
+                    cov = "https://www.manga-news.com" + cov
+                sec["cover_url"] = cov
+        sections.append(sec)
+    return sections
+
+
 def mn_parse_series_and_volumes(fetcher, series_url, author_map, wanted_nums, is_oneshot=False):
-    forced_ed_slug = ""
-    ed_publisher = ""
-    ed_title = ""
-    effective_series_url = series_url
-    m_ed = re.search(r"/index\.php/manga/([^/?#]+)(?:/vol-\d+)?/?$", str(series_url or ""), re.IGNORECASE)
+    forced_ed_slug, ed_publisher, ed_title = "", "", ""
+    effective_series_url = re.sub(
+        r"/index\.php/serie/editions/([^/?#]+)/?$",
+        r"/index.php/serie/\1", str(series_url or ""), flags=re.I,
+    )
+    m_ed = re.search(r"/index\.php/manga/([^/?#]+)(?:/vol-\d+)?/?$", effective_series_url, re.I)
     if m_ed:
         forced_ed_slug = m_ed.group(1)
         st_ed, html_ed = fetcher.get(series_url)
         if st_ed == 200 and html_ed:
-            sp_ed = BeautifulSoup(html_ed, "lxml")
+            sp_ed = BeautifulSoup(html_ed, "html.parser")
             ed_infos = parse_mn_entry_infos(sp_ed)
-            ed_publisher = re.sub(r"\s*\(.*?\)\s*$", "", ed_infos.get("editeur vf") or ed_infos.get("editeur") or "").strip()
+            ed_pub = ed_infos.get("editeur vf") or ed_infos.get("editeur") or ""
+            ed_publisher = re.sub(r"\s*\(.*?\)\s*$", "", ed_pub).strip()
             h1_ed = sp_ed.select_one("h1")
             if h1_ed:
-                ed_title = re.sub(r"\s+Vol\.?\s*\d+.*$", "", nfc_clean(h1_ed.get_text(" ", strip=True)), flags=re.IGNORECASE).strip()
+                t_ed = nfc_clean(h1_ed.get_text(" ", strip=True))
+                ed_title = re.sub(r"\s+Vol\.?\s*\d+.*$", "", t_ed, flags=re.I).strip()
             parent_u = _mn_find_parent_series_url(sp_ed, forced_ed_slug)
             if parent_u:
                 effective_series_url = parent_u
@@ -1017,21 +1144,20 @@ def mn_parse_series_and_volumes(fetcher, series_url, author_map, wanted_nums, is
             status, html = fetcher.get(series_url)
         if status != 200 or not html:
             return None
-    soup = BeautifulSoup(html, "lxml")
-
+    soup = BeautifulSoup(html, "html.parser")
     h1 = soup.select_one("h1")
     web_title = ed_title or (reorder_trailing_paren(h1.get_text(" ", strip=True)) if h1 else "")
-
     infos = parse_mn_entry_infos(soup)
-    publisher = ed_publisher or re.sub(r"\s*\(.*?\)\s*$", "", infos.get("editeur vf") or infos.get("editeur") or "").strip()
+    pub = infos.get("editeur vf") or infos.get("editeur") or ""
+    publisher = ed_publisher or re.sub(r"\s*\(.*?\)\s*$", "", pub).strip()
 
     genres = []
     for k in ("genre", "genres", "type"):
         if infos.get(k):
             for part in re.split(r"[,/|]", infos[k]):
-                p = nfc_clean(part).lower()
-                if p and p not in ("manga", "bd"):
-                    genres.append(p)
+                gp = nfc_clean(part).lower()
+                if gp and gp not in ("manga", "bd"):
+                    genres.append(gp)
 
     status_text = " ".join(infos.get(k, "") for k in ("vf", "statut", "statut vf", "vo", "statut vo"))
     if not status_text:
@@ -1043,8 +1169,7 @@ def mn_parse_series_and_volumes(fetcher, series_url, author_map, wanted_nums, is
     syn_el = soup.select_one("#summary, [itemprop='description'], .bigsize")
     web_summary = clean_summary(syn_el.get_text("\n", strip=True)) if syn_el else ""
 
-    series_authors = []
-    seen_sa = set()
+    series_authors, seen_sa = [], set()
     for mn_k, komga_role in [("scenario", "writer"), ("dessin", "penciller"), ("traducteur", "translator")]:
         val = infos.get(mn_k, "")
         if not val:
@@ -1055,21 +1180,41 @@ def mn_parse_series_and_volumes(fetcher, series_url, author_map, wanted_nums, is
                 seen_sa.add((nn.lower(), komga_role))
                 series_authors.append({"name": nn, "role": komga_role})
 
-    slug = forced_ed_slug or effective_series_url.rstrip("/").split("/")[-1]
-    vol_urls = {}
-    oneshot_vol_url = None
-    for a in soup.select("a[href*='/manga/']"):
-        href = a.get("href", "").strip()
-        low_h = href.lower()
-        if any(skip in low_h for skip in ("/critique/", "/visuels/", "/fans/", "/manga-vo/")):
-            continue
-        full_h = href if href.startswith("http") else "https://www.manga-news.com/" + href.lstrip("/")
-        if f"/manga/{slug.lower()}/" in low_h:
-            m = re.search(r"/vol-(\d+)\b", href, re.IGNORECASE)
-            if m:
-                vol_urls[int(m.group(1))] = full_h
-        elif low_h.rstrip("/").endswith(f"/index.php/manga/{slug.lower()}"):
-            oneshot_vol_url = full_h
+    series_slug = effective_series_url.rstrip("/").split("/")[-1]
+    sections = mn_list_series_editions(fetcher, effective_series_url, enrich=False)
+    selected_sec = None
+    if sections:
+        if forced_ed_slug:
+            selected_sec = next((s for s in sections if forced_ed_slug in s["slugs"]), None)
+            if not selected_sec:
+                fl = forced_ed_slug.lower()
+                selected_sec = next((s for s in sections if any(sl.lower() == fl for sl in s["slugs"])), None)
+        else:
+            selected_sec = next((s for s in sections if series_slug in s["slugs"]), None)
+            if not selected_sec:
+                sl0 = series_slug.lower()
+                selected_sec = next((s for s in sections if any(sl.lower() == sl0 for sl in s["slugs"])), None)
+            if not selected_sec:
+                selected_sec = sections[0]
+
+    vol_urls, oneshot_vol_url = {}, None
+    if selected_sec:
+        vol_urls = dict(selected_sec["vols"])
+        slug = forced_ed_slug or selected_sec["slugs"][0]
+    else:
+        slug = forced_ed_slug or series_slug
+        for a in soup.select("a[href*='/manga/']"):
+            href = a.get("href", "").strip()
+            low_h = href.lower()
+            if any(skip in low_h for skip in ("/critique/", "/visuels/", "/fans/", "/manga-vo/")):
+                continue
+            full_h = href if href.startswith("http") else "https://www.manga-news.com/" + href.lstrip("/")
+            if f"/manga/{slug.lower()}/" in low_h:
+                m = re.search(r"/vol-(\d+)\b", href, re.I)
+                if m:
+                    vol_urls[int(m.group(1))] = full_h
+            elif low_h.rstrip("/").endswith(f"/index.php/manga/{slug.lower()}"):
+                oneshot_vol_url = full_h
 
     albums_by_num = {}
     for vnum in sorted(wanted_nums):
@@ -1150,7 +1295,7 @@ def load_config():
 
 
 def load_author_mapping():
-    mapping = {"__lower__": {}}
+    mapping = {"__lower__": {}, "__canon__": {}}
     path = TABLES_DIR / "auteurs_mapping.csv"
     if not path.exists():
         return mapping
@@ -1164,6 +1309,13 @@ def load_author_mapping():
             val = None if action == "SUPPRIMER" else (dst or src)
             mapping[src] = val
             mapping["__lower__"][src.lower()] = val
+            ck_src = author_canonical_key(src)
+            if ck_src and ck_src not in mapping["__canon__"]:
+                mapping["__canon__"][ck_src] = val
+            if val:
+                ck_val = author_canonical_key(val)
+                if ck_val and ck_val not in mapping["__canon__"]:
+                    mapping["__canon__"][ck_val] = val
     return mapping
 
 
@@ -1255,8 +1407,9 @@ def merge_authors(existing, web_authors):
     for a in list(existing) + list(web_authors):
         n = nfc_clean(a.get("name") or "")
         r = (a.get("role") or "").strip()
-        if n and (n.lower(), r.lower()) not in seen:
-            seen.add((n.lower(), r.lower()))
+        ck = author_canonical_key(n) or n.lower()
+        if n and (ck, r.lower()) not in seen:
+            seen.add((ck, r.lower()))
             result.append({"name": n, "role": r})
     return result
 

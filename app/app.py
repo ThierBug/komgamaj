@@ -186,13 +186,30 @@ def _build_proposal_entry(sid, title, books_count, res, raw_patch):
     s_diffs = list(rp.get("series_diffs") or [])
     b_patches = list(rp.get("book_patches") or [])
     has_changes = bool(s_patch or s_diffs or b_patches)
+    f_src = rp.get("source") or res.get("source") or ""
+    f_url = rp.get("url") or res.get("url") or ""
+    f_cov, f_sim = "", None
+    if has_changes and f_url:
+        try:
+            _c = {"url": f_url, "source": f_src or ("mn" if "manga-news" in f_url else "bdt")}
+            _f = m3.CachedFetcher(CACHE_DB)
+            try:
+                _enrich_candidates_covers(sid, [_c], _f)
+            finally:
+                _f.close()
+            f_cov = _c.get("cover_url") or ""
+            f_sim = _c.get("similarity")
+        except Exception:
+            pass
     return {
         "series_id": str(sid),
         "title": rp.get("title") or title,
         "books_count": rp.get("books_count", books_count),
         "status": "found" if has_changes else "empty",
-        "source": rp.get("source") or res.get("source") or "",
-        "url": rp.get("url") or res.get("url") or "",
+        "source": f_src,
+        "url": f_url,
+        "cover_url": f_cov,
+        "similarity": f_sim,
         "candidates": [],
         "series_patch": s_patch,
         "series_diffs": s_diffs,
@@ -209,6 +226,8 @@ def _compact_proposal(p):
         "status": p.get("status"),
         "source": p.get("source") or "",
         "url": p.get("url") or "",
+        "cover_url": p.get("cover_url") or "",
+        "similarity": p.get("similarity"),
         "error": p.get("error") or "",
         "ts": p.get("ts") or "",
         "candidates": p.get("candidates") or [],
@@ -807,11 +826,17 @@ def summarize_book(book):
     }
 
 
+_OS_PATH_RE = re.compile(r"(?:^|[\\/ _-])(os|one[- ]?shots?)(?:[\\/ _-]|$)", re.I)
+
+
 def format_series_card(s, libs, overrides, sample_books):
     sid = s["id"]
     sm = s.get("metadata") or {}
     ov = overrides.get(sid)
+    lib_name = libs.get(s.get("libraryId", ""), "?")
+    is_os = bool(_OS_PATH_RE.search(str(s.get("url") or "")) or _OS_PATH_RE.search(lib_name))
     return {
+        "is_oneshot_folder": is_os,
         "series_id": sid,
         "title": m3.nfc_clean(sm.get("title") or s.get("name") or ""),
         "library_id": s.get("libraryId", ""),
@@ -1372,7 +1397,8 @@ def analyze_series(series_id, apply=False, force_refresh=True, fix_numbers=False
                     "series_id": series_id,
                     "title": s_title,
                     "library": lib_name,
-                    "candidates": candidates,
+                    "candidates": _enrich_candidates_covers(series_id, candidates, fetcher),
+
                     "num_shifts": len(num_fixes),
                     "message": "Aucune fiche web fiable trouvée. Choisis un candidat ci-dessous ou colle une URL Bedetheque / Manga-News.",
                 }
@@ -1643,7 +1669,7 @@ def analyze_series(series_id, apply=False, force_refresh=True, fix_numbers=False
                 "num_shifts": len(num_fixes),
                 "series_diffs": s_diffs,
                 "book_changes": [{"label": bp["label"], "diffs": bp["diffs"]} for bp in book_patches],
-                "candidates": candidates,
+                "candidates": _enrich_candidates_covers(series_id, candidates, fetcher),
                 "fresh_series": fresh_series,
                 "fresh_books": fresh_books,
             }
@@ -1854,6 +1880,7 @@ function populateLibs(libs) {
 function renderCardInner(s) {
   const stCls = s.status === "ENDED" ? "ok" : (s.status === "ABANDONED" ? "err" : "info");
   const tot = s.total_book_count ? `${s.books_count}/${s.total_book_count}` : `${s.books_count} t.`;
+  const osBadge = s.is_oneshot_folder ? `<span class="pill info" title="One-Shot">OS</span>` : "";
   const ovBadge = s.override ? `<span class="pill ok">Override ${esc(s.override.source.toUpperCase())}</span>` : "";
   const hasIncompTag = (s.tags || []).some(t => t.toLowerCase() === "série incomplète");
   const isShortCount = s.total_book_count && s.books_count < s.total_book_count;
@@ -1883,6 +1910,7 @@ function renderCardInner(s) {
             <span class="pill">${esc(s.library_name)}</span>
             <span class="pill ${stCls}">${esc(s.status)}</span>
             <span class="pill">${esc(tot)}</span>
+${osBadge}
             ${s.publisher ? `<span>${esc(s.publisher)}</span>` : `<span style="color:var(--warn)">Sans éditeur</span>`}
             ${ovBadge}${incompTag}${s.missing_badge ? `<span class="pill ${s.missing_badge.startsWith("Trous") || s.missing_badge.toLowerCase().includes("manquant") || s.missing_badge.includes("incomplète") ? "warn" : "info"}">${esc(s.missing_badge)}</span>` : ""}
           </div>
@@ -2011,13 +2039,21 @@ async function runAnalyze(sid, apply, btn) {
 function renderResult(sid, d) {
   const box = document.getElementById(`res-${sid}`);
   if (!d.matched) {
-    const cands = (d.candidates || []).map(c =>
-      `<div class="cand">
-        <span class="pill">${esc(c.source.toUpperCase())} ${c.score}</span>
-        <a href="${esc(c.url)}" target="_blank">${esc(c.label)}</a>
-        <button onclick="pickCand('${sid}', '${esc(c.url)}')">Utiliser</button>
-      </div>`
-    ).join("");
+    const cands = (d.candidates || []).map(c => {
+      const sim = (c.similarity !== undefined && c.similarity !== null)
+        ? `<span class="pill ${c.similarity >= 75 ? "ok" : (c.similarity >= 55 ? "info" : "warn")}">${c.similarity}%</span>` : "";
+      const cImg = c.cover_url
+        ? `<img src="/api/bdt_img?url=${encodeURIComponent(c.cover_url)}" style="height:64px;width:45px;object-fit:cover;border-radius:4px;border:1px solid #334155" loading="lazy" alt="">` : "";
+      return `<div class="cand" style="display:flex;align-items:center;gap:8px;margin-top:6px">
+        <img src="/api/thumb/${sid}" style="height:64px;width:45px;object-fit:cover;border-radius:4px;opacity:.85" title="Komga T#1" loading="lazy" alt="">
+        ${cImg}
+        <div style="flex:1;min-width:0">
+          <span class="pill">${esc(c.source.toUpperCase())} ${c.score}</span> ${sim}
+          <a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.label)} ↗</a>
+        </div>
+        <button onclick="pickCand('${sid}', '${esc(c.url)}', this)">Utiliser</button>
+      </div>`;
+    }).join("");
     box.innerHTML = `<div class="res"><div class="banner warn">${esc(d.message)}</div>${cands || "Aucun candidat proposé."}</div>`;
     return;
   }
@@ -2048,33 +2084,58 @@ function renderResult(sid, d) {
   </div>`;
 }
 
-async function pickCand(sid, url) {
+async function pickCand(sid, url, btn=null) {
   document.getElementById(`ov-${sid}`).value = url;
-  await saveOv(sid, null, true);
+  await saveOv(sid, btn, true);
 }
 
-async function saveOv(sid, btn, autoPreview=false) {
-  const url = document.getElementById(`ov-${sid}`).value.trim();
+async function saveOv(sid, btn, autoPreview=false, forcedUrl=null) {
+  const inp = document.getElementById(`ov-${sid}`);
+  const url = (forcedUrl || (inp ? inp.value : "")).trim();
   if (!url) return;
-  if (btn) btn.disabled = true;
+  if (forcedUrl && inp) inp.value = forcedUrl;
+  const oldTxt = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ Chargement..."; }
+  const resEl = document.getElementById(`res-${sid}`);
+  if (resEl) {
+    resEl.style.display = "block";
+    resEl.innerHTML = `<div class="muted" style="padding:8px 0">⏳ ${forcedUrl ? "Enregistrement de l'édition" : "Recherche des éditions"}...</div>`;
+  }
   try {
     const r = await fetch("/api/override", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({series_id: sid, url})
+      body: JSON.stringify({series_id: sid, url, force: Boolean(forcedUrl)})
     });
     const d = await r.json();
     if (!d.ok) throw new Error(d.error);
+    if (d.choose_edition && d.editions?.length) {
+      const kImg = document.querySelector(`#card-${sid} img`)?.getAttribute("src") || "";
+      const _e = s => String(s || "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+      const rows = d.editions.map(ed => {
+        const s = ed.similarity, sc = s >= 75 ? "#22c55e" : s >= 50 ? "#f59e0b" : "#94a3b8";
+        const badge = s != null ? `<span style="background:${sc}22;color:${sc};border:1px solid ${sc}66;padding:2px 6px;border-radius:6px;font-size:11px;font-weight:700">${s}%</span>` : "";
+        const kTh = kImg ? `<img src="${_e(kImg)}" style="height:68px;width:48px;object-fit:cover;border-radius:4px;border:1px solid #334155">` : "";
+        const cov = ed.cover_url ? `<img src="/api/bdt_img?url=${encodeURIComponent(ed.cover_url)}" style="height:68px;width:48px;object-fit:cover;border-radius:4px;border:1px solid #334155">` : "";
+        const meta = [ed.publisher, ed.year, ed.count ? `${ed.count} t. (${ed.range})` : ""].filter(Boolean).join(" · ");
+        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px;margin-top:6px;background:#0f172a;border:1px solid #1e293b;border-radius:8px"><div style="display:flex;align-items:center;gap:8px;min-width:0">${kTh}${cov}<div style="min-width:0"><div style="font-weight:600;color:#e2e8f0">${_e(ed.label)}${ed.title ? " — " + _e(ed.title) : ""} ${badge}</div><div class="muted" style="font-size:12px">${_e(meta)}</div><a href="${_e(ed.url)}" target="_blank" style="font-size:11px;color:#38bdf8;word-break:break-all">${_e(ed.url)}</a></div></div><button class="btn-primary" style="white-space:nowrap" data-url="${_e(ed.url)}" onclick="saveOv('${sid}', this, false, this.dataset.url)">✓ Choisir cette édition</button></div>`;
+      }).join("");
+      if (resEl) resEl.innerHTML = `<div style="padding:6px 0"><div style="font-weight:600;color:#fbbf24;margin-bottom:4px">📚 ${d.editions.length} éditions détectées sur Manga-News — choisis celle qui correspond :</div>${rows}</div>`;
+      return;
+    }
     const idx = currentSeries.findIndex(x => x.series_id === sid);
     if (idx !== -1) {
       currentSeries[idx].override = {source: d.source, url: d.url};
       const card = document.getElementById(`card-${sid}`);
       if (card) card.innerHTML = renderCardInner(currentSeries[idx]);
+      const resEl2 = document.getElementById(`res-${sid}`);
+      if (resEl2) { resEl2.style.display = "block"; resEl2.innerHTML = `<div class="muted" style="padding:8px 0">⏳ Override enregistré (${d.source || "web"}), analyse en cours...</div>`; }
     }
     await runAnalyze(sid, false);
   } catch (e) {
+    if (resEl) resEl.innerHTML = `<div style="color:#f87171;padding:8px 0">❌ Erreur override : ${e.message}</div>`;
     alert("Erreur override : " + e.message);
   } finally {
-    if (btn) btn.disabled = false;
+    if (btn) { btn.disabled = false; btn.textContent = oldTxt || "💾"; }
   }
 }
 
@@ -2636,10 +2697,16 @@ function renderSemiBoxHTML(s, prop, isCurrent) {
       const subUrl = (hasTitle && url)
         ? `<div style="font-size:11px;opacity:.8;margin-top:2px"><a class="semi-link" href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a></div>`
         : "";
+      const sim = (c.similarity !== undefined && c.similarity !== null)
+        ? `<span class="pill ${c.similarity >= 75 ? "ok" : (c.similarity >= 55 ? "info" : "warn")}">${c.similarity}%</span>` : "";
+      const cImg = c.cover_url
+        ? `<img src="/api/bdt_img?url=${encodeURIComponent(c.cover_url)}" style="height:68px;width:48px;object-fit:cover;border-radius:4px;border:1px solid #334155;flex-shrink:0" loading="lazy" alt="">` : "";
       return `
-      <div class="semi-row" style="align-items:center">
+      <div class="semi-row" style="align-items:center;gap:8px">
+        <img src="/api/thumb/${sid}" style="height:68px;width:48px;object-fit:cover;border-radius:4px;opacity:.85;flex-shrink:0" title="Komga T#1" loading="lazy" alt="">
+        ${cImg}
         <div style="flex:1;min-width:0">
-          <span class="pill">${esc(String(c.source || "").toUpperCase())} ${esc(String(c.score || ""))}</span>
+          <span class="pill">${esc(String(c.source || "").toUpperCase())} ${esc(String(c.score || ""))}</span> ${sim}
           ${linkHtml}
           ${subUrl}
         </div>
@@ -2667,6 +2734,17 @@ function renderSemiBoxHTML(s, prop, isCurrent) {
   let details = "";
   if (open) {
     const rows = [];
+    if (prop.cover_url || prop.similarity !== undefined && prop.similarity !== null) {
+      const sim = (prop.similarity !== undefined && prop.similarity !== null)
+        ? `<span class="pill ${prop.similarity >= 75 ? "ok" : (prop.similarity >= 55 ? "info" : "warn")}">${prop.similarity}%</span>` : "";
+      const wImg = prop.cover_url
+        ? `<img src="/api/bdt_img?url=${encodeURIComponent(prop.cover_url)}" style="height:68px;width:48px;object-fit:cover;border-radius:4px;border:1px solid #334155;flex-shrink:0" title="Fiche web" loading="lazy" alt="">` : "";
+      rows.push(`<div class="semi-row" style="align-items:center;gap:8px">
+        <img src="/api/thumb/${sid}" style="height:68px;width:48px;object-fit:cover;border-radius:4px;opacity:.85;flex-shrink:0" title="Komga T#1" loading="lazy" alt="">
+        ${wImg}
+        <div style="font-size:12px;opacity:.9">Correspondance jaquette T#1 ${sim} ${srcLink}</div>
+      </div>`);
+    }
     if (sDiffs.length) {
       rows.push(`<div class="semi-row">
         <label>
@@ -2944,12 +3022,33 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "added": True, "verified_count": len(load_verified())})
             elif p.path == "/api/override":
                 sid = body["series_id"]
-                invalidate_semi_proposal(sid)
                 if body.get("delete"):
+                    invalidate_semi_proposal(sid)
                     self.send_json({"ok": True, "deleted": delete_override(sid)})
                 else:
-                    src, url = save_override(sid, body.get("url", ""))
-                    self.send_json({"ok": True, "source": src, "url": url})
+                    raw_u = (body.get("url") or "").strip()
+                    sent = False
+                    if (not body.get("force") and "manga-news.com" in raw_u.lower()
+                            and re.search(r"/index\.php/serie/(?:editions/)?[^/?#]+/?$", raw_u, re.I)
+                            and hasattr(m3, "mn_list_series_editions")):
+                        _f = m3.CachedFetcher(CACHE_DB)
+                        try:
+                            secs = m3.mn_list_series_editions(_f, raw_u, enrich=True)
+                            if len(secs) > 1:
+                                cands = [{"source": "mn", "url": s["first_url"], "label": s.get("label", ""),
+                                          "title": s.get("title", ""), "publisher": s.get("publisher", ""),
+                                          "year": s.get("year", ""), "count": s.get("count", 0),
+                                          "range": s.get("range", ""), "cover_url": s.get("cover_url", ""),
+                                          "score": 1.0 - s.get("idx", 0) * 0.01} for s in secs]
+                                _enrich_candidates_covers(sid, cands, _f)
+                                self.send_json({"ok": True, "choose_edition": True, "editions": cands})
+                                sent = True
+                        finally:
+                            _f.close()
+                    if not sent:
+                        invalidate_semi_proposal(sid)
+                        src, url = save_override(sid, raw_u)
+                        self.send_json({"ok": True, "source": src, "url": url})
             elif p.path == "/api/mode":
                 res = set_mode(
                     body.get("mode", "manual"),
@@ -3040,6 +3139,63 @@ def _cover_similarity(sig_a, sig_b):
     hist_sim = sum(min(a, b) for a, b in zip(hist_a, hist_b)) / 3.0
     score = (0.65 * dhash_sim + 0.35 * hist_sim) * 100.0
     return int(round(max(0.0, min(100.0, score))))
+
+def _extract_candidate_cover(fetcher, url, source):
+    try:
+        res_get = fetcher.get(url)
+        html = (res_get[1] if len(res_get) > 1 else '') if isinstance(res_get, tuple) else res_get
+        if not html:
+            return ""
+        from bs4 import BeautifulSoup
+        sp = BeautifulSoup(html, "html.parser")
+        og = sp.select_one('meta[property="og:image"]')
+        if og and og.get("content"):
+            cu = og["content"].strip()
+            if cu.startswith("http") and "logo" not in cu.lower():
+                return cu
+        sel = '.couverture img, img[src*="Couvertures"]' if source == "bdt" else '.entryPicture img, img[src*="/public/images/vols/"], img[src*="/public/images/series/"]'
+        img = sp.select_one(sel)
+        if img:
+            cu = (img.get("data-src") or img.get("src") or "").strip()
+            if cu.startswith("//"):
+                cu = "https:" + cu
+            elif cu.startswith("/"):
+                cu = ("https://www.bedetheque.com" if source == "bdt" else "https://www.manga-news.com") + cu
+            if cu.startswith("http"):
+                return cu
+    except Exception:
+        pass
+    return ""
+
+
+def _enrich_candidates_covers(series_id, candidates, fetcher):
+    if not candidates:
+        return candidates
+    sig_k = None
+    try:
+        raw_k, _ = komga_req(f"/api/v1/series/{series_id}/thumbnail", binary=True)
+        if raw_k:
+            sig_k = _img_signature(raw_k)
+    except Exception:
+        pass
+    for c in candidates[:6]:
+        if not c.get("cover_url"):
+            c["cover_url"] = _extract_candidate_cover(fetcher, c.get("url", ""), c.get("source", ""))
+    def _sim(c):
+        cu = c.get("cover_url")
+        if cu and sig_k:
+            try:
+                raw_c = _download_bdt_bytes(cu)
+                if raw_c:
+                    c["similarity"] = _cover_similarity(sig_k, _img_signature(raw_c))
+            except Exception:
+                pass
+        return c
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(_sim, candidates[:6]))
+    candidates.sort(key=lambda x: (x.get("similarity", -1), x.get("score", 0)), reverse=True)
+    return candidates
+
 
 def _download_bdt_bytes(url):
     import requests
